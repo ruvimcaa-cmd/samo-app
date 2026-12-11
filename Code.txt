@@ -1,0 +1,470 @@
+/* «Само»: личный учёт расходов. Этот файл целиком вставьте в Код.gs (Code.gs).
+   1) выберите функцию setup и нажмите «Выполнить»;
+   2) ключ появится в журнале и на листе «Настройки». */
+var COLS = ['id', 'ts', 'type', 'merchant', 'amount', 'currency', 'base', 'cat', 'card', 'source', 'note', 'raw', 'balance', 'status'];
+var HEAD = ['ID', 'Когда', 'Тип', 'Где', 'Сумма', 'Валюта', 'В леях', 'Раздел', 'Карта', 'Источник', 'Заметка', 'Текст уведомления', 'Баланс', 'Статус'];
+var NUMS = { amount: 1, base: 1, balance: 1 };
+
+function setup() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet(), P = PropertiesService.getScriptProperties();
+  if (!ss) throw new Error('Откройте редактор из Google Таблицы: Расширения → Apps Script');
+  P.setProperty('SHEET', ss.getId());
+  var k = P.getProperty('KEY');
+  if (!k) { k = Utilities.getUuid().replace(/-/g, ''); P.setProperty('KEY', k) }
+  var s = ss.getSheetByName('Операции') || ss.insertSheet('Операции');
+  if (s.getLastRow() === 0) {
+    s.getRange(1, 1, 1, HEAD.length).setValues([HEAD]).setFontWeight('bold'); s.setFrozenRows(1);
+    COLS.forEach(function (c, i) { if (!NUMS[c]) s.getRange(1, i + 1, s.getMaxRows(), 1).setNumberFormat('@') });
+  }
+  var c = ss.getSheetByName('Настройки') || ss.insertSheet('Настройки');
+  if (!c.getRange('B2').getValue()) c.getRange('A2:B2').setValues([['Данные приложения', JSON.stringify(Core.blank().settings)]]);
+  c.getRange('A1:B1').setValues([['Ключ доступа (никому не показывайте)', k]]);
+  try { rates_() } catch (e) { }
+  console.log('Готово. Ваш ключ: ' + k + '\nПосле развёртывания добавьте к адресу приложения: ?key=' + k);
+}
+function book_() { return SpreadsheetApp.openById(PropertiesService.getScriptProperties().getProperty('SHEET')) }
+function auth_(k) { var K = PropertiesService.getScriptProperties().getProperty('KEY'); if (!K || String(k) !== K) throw new Error('KEY') }
+function cell_(c, v) {
+  if (v === undefined || v === null) return '';
+  if (NUMS[c]) return v === '' ? '' : +v;
+  v = String(v); return /^[=+\-@']/.test(v) ? "'" + v : v;
+}
+function row_(o) { return COLS.map(function (c) { return cell_(c, o[c]) }) }
+function obj_(r) {
+  var o = {};
+  COLS.forEach(function (c, i) { var v = r[i]; o[c] = v instanceof Date ? Core.stamp(v) : NUMS[c] ? (v === '' ? '' : +v) : String(v) });
+  return o;
+}
+function read_(limit) {
+  var ss = book_(), s = ss.getSheetByName('Операции'), n = s.getLastRow() - 1, from = limit && n > limit ? n - limit + 2 : 2, st = Core.blank();
+  if (n > 0) st.ops = s.getRange(from, 1, n + 2 - from, COLS.length).getValues().map(obj_).filter(function (o) { return o.id && o.ts });
+  try { var x = JSON.parse(ss.getSheetByName('Настройки').getRange('B2').getValue()); for (var k in x) st.settings[k] = x[k] } catch (e) { }
+  st.rates = rates_();
+  return st;
+}
+/* Официальный курс Нацбанка Молдовы, раз в 12 часов */
+function rates_() {
+  var P = PropertiesService.getScriptProperties(), old = JSON.parse(P.getProperty('RATES') || '{}');
+  if (old.at && Date.now() - old.at < 432e5) return old.r;
+  try {
+    var d = Utilities.formatDate(new Date(), 'Europe/Chisinau', 'dd.MM.yyyy');
+    var x = UrlFetchApp.fetch('https://www.bnm.md/en/official_exchange_rates?get_xml=1&date=' + d, { muteHttpExceptions: true }).getContentText();
+    var r = { MDL: 1 }, re = /<CharCode>(\w+)<\/CharCode>\s*<Nominal>(\d+)<\/Nominal>[\s\S]*?<Value>([\d.]+)<\/Value>/g, m;
+    while ((m = re.exec(x))) r[m[1]] = +m[3] / +m[2];
+    if (r.EUR) { P.setProperty('RATES', JSON.stringify({ at: Date.now(), r: r })); return r }
+  } catch (e) { console.warn('Курс не загрузился: ' + e) }
+  P.setProperty('RATES', JSON.stringify({ at: Date.now() - 396e5, r: old.r || {} }));
+  return old.r || {};
+}
+function find_(s, id) {
+  var n = s.getLastRow(); if (n < 2) return 0;
+  var f = s.getRange(2, 1, n - 1, 1).createTextFinder(id).matchEntireCell(true).findNext();
+  return f ? f.getRow() : 0;
+}
+function put_(o) {
+  var s = book_().getSheetByName('Операции'), r = find_(s, o.id) || s.getLastRow() + 1;
+  if (r > s.getMaxRows()) s.insertRowsAfter(s.getMaxRows(), 200);
+  var g = s.getRange(r, 1, 1, COLS.length);
+  g.setNumberFormats([COLS.map(function (c) { return NUMS[c] ? '0.00' : '@' })]); g.setValues([row_(o)]);
+}
+function take_(inp) {
+  var st = read_(1500), r = Core.ingest(st, inp, new Date());
+  if (r.action === 'add' || r.action === 'merge') (r.ops || [r.op]).forEach(put_);
+  if (r.settings) book_().getSheetByName('Настройки').getRange('B2').setValue(JSON.stringify(r.settings));
+  return r;
+}
+function locked_(f) { var l = LockService.getScriptLock(); l.waitLock(20000); try { return f() } finally { l.releaseLock() } }
+
+/* Сюда телефон присылает покупку */
+function doPost(e) {
+  var out;
+  try {
+    var q = e.parameter || {}, body = (e.postData && e.postData.contents) || '', b = {};
+    auth_(q.key);
+    try { b = JSON.parse(body) } catch (x) { b = { text: body } }
+    if (!b || typeof b !== 'object') b = { text: body };
+    out = locked_(function () { return take_({ text: b.text, amount: b.amount, merchant: b.merchant, card: b.card, via: q.via === 'wallet' || q.via === 'cash' ? q.via : 'push' }).message });
+  } catch (err) { out = err.message === 'KEY' ? 'Неверный ключ' : 'Ошибка: ' + err.message }
+  return ContentService.createTextOutput(out);
+}
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index').setTitle('Само').addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}
+/* Вызовы с экрана приложения */
+function api(k, op, a) {
+  auth_(k);
+  if (op === 'load') { var st = read_(6000); st.ops.forEach(function (o) { o.raw = '' }); st.url = ScriptApp.getService().getUrl(); return JSON.stringify(st) }
+  return JSON.stringify(locked_(function () {
+    if (op === 'ingest') return take_(a);
+    if (op === 'save') {
+      var s = book_().getSheetByName('Операции'), r = find_(s, a.id);
+      if (r && !a.raw) a.raw = String(s.getRange(r, COLS.indexOf('raw') + 1).getValue());
+      put_(a); return 1;
+    }
+    if (op === 'delete') { var s2 = book_().getSheetByName('Операции'), r2 = find_(s2, a.id); if (r2) s2.deleteRow(r2); return 1 }
+    if (op === 'settings') { book_().getSheetByName('Настройки').getRange('B2').setValue(JSON.stringify(a)); return 1 }
+    if (op === 'recat') {
+      var s3 = book_().getSheetByName('Операции'), n = s3.getLastRow() - 1; if (n < 1) return 0;
+      var g = s3.getRange(2, 1, n, COLS.length).getValues(), ci = COLS.indexOf('cat');
+      s3.getRange(2, ci + 1, n, 1).setValues(g.map(function (r) { var o = obj_(r); return [o.type !== 'income' && Core.key(o.merchant) === a.key ? a.cat : o.cat] }));
+      return 1;
+    }
+    throw new Error('Неизвестная команда');
+  }));
+}
+
+/* Ядро: разбор уведомлений, категории, дубли, подписки, прогноз. Общее для сервера и экрана. */
+var Core = (function () {
+  var CATS = [
+    { id: 'food', name: 'Продукты', kw: 'linella,kaufland,nr 1,nr1,fidesco,fourchette,furshet,local,merci,cip,metro,lidl,auchan,ashan,carrefour,mega image,pyaterochka,magnit,perekrestok,lenta,diksi,vkusvill,samokat,azbuka vkusa,spar,supermarket,market alimentar,alimentara,produkty,lavka,penny' },
+    { id: 'cafe', name: 'Кафе и доставка', kw: 'andys,andy s,la placinte,tucano,mcdonalds,mcdonald s,kfc,starbucks,glovo,bolt food,wolt,star kebab,salat,cafe,caffe,coffee,kafe,kofe,kofeynya,restaurant,restoran,pizza,pizzeria,sushi,burger,vkusno i tochka,yandex eda,yandex.eda,delivery club,bistro,bar,pub,bakery,patiserie,kebab,dodo' },
+    { id: 'transport', name: 'Транспорт', kw: 'yandex go,yandex taxi,yandex.taxi,yandex.go,taxi,taksi,uber,bolt,itaxi,metropoliten,mosmetro,troleibuz,autobuz,rtec,parking,parcare,parkovka,rzd,gara,citydrive,delimobil' },
+    { id: 'car', name: 'Авто', kw: 'lukoil,rompetrol,petrom,tirex,bemol,vento,avante,gazprom neft,gazpromneft,rosneft,shell,azs,benzin,petrol,auto service,autoservice,spalatorie auto,vianor,service auto' },
+    { id: 'home', name: 'Дом и счета', kw: 'premier energy,moldovagaz,energocom,apa canal,apa-canal,infocom,termoelectrica,zhkh,zhku,kommunal,chirie,arenda,kvartplata,ikea,jysk,hoff,leroy merlin,lemana pro,supraten,maximum,casa,hornbach,dedeman' },
+    { id: 'telecom', name: 'Связь и интернет', kw: 'moldcell,orange,moldtelecom,unite,starnet,arax,mts,beeline,bilayn,megafon,tele2,t2,yota,rostelekom,rostelecom,vodafone,digi' },
+    { id: 'subs', name: 'Подписки', kw: 'netflix,spotify,youtube,google one,google play,google storage,apple.com bill,apple com bill,apple.com,icloud,itunes,chatgpt,openai,claude,anthropic,adobe,canva,figma,midjourney,higgsfield,notion,dropbox,microsoft,telegram premium,yandex plus,yandex plyus,kinopoisk,ivi,okko,patreon,github,disney,hbo,playstation plus,hostinger' },
+    { id: 'health', name: 'Здоровье', kw: 'farmacia,farmacie,felicia,hippocrates,orient,apteka,apteca,pharmacy,rigla,gorzdrav,zdravsiti,medpark,medexpert,synevo,invitro,clinica,klinika,clinic,dental,stomatolog,stomatologiya,optica,optika,terramed' },
+    { id: 'shop', name: 'Покупки', kw: 'zara,h m,hm,bershka,pull bear,reserved,mango,nike,adidas,decathlon,sportmaster,wildberries,ozon,aliexpress,amazon,ebay,temu,shein,iherb,enter,darwin,bomba,xstore,dns,mvideo,eldorado,megamarket,lamoda,999,librarius,malldova,detskiy mir,sephora' },
+    { id: 'beauty', name: 'Красота и спорт', kw: 'barber,barbershop,salon,frizerie,beauty,manikyur,manicure,gym,fitness,fitnes,sport club,unefit,worldclass,world class,niagara' },
+    { id: 'fun', name: 'Отдых', kw: 'cineplex,cinema,kino,kinoteatr,teatr,theatre,steam,steampowered,playstation,xbox,nintendo,epic games,iticket,concert,kontsert,muzeu,muzey,bowling,karaoke,epicgames' },
+    { id: 'travel', name: 'Поездки', kw: 'booking,airbnb,hotel,otel,hostel,air moldova,flyone,wizz,wizzair,ryanair,aeroflot,pobeda,aviasales,turkish airlines,tarom,hisky,duty free,ostrovok' },
+    { id: 'edu', name: 'Учёба', kw: 'udemy,coursera,skillbox,stepik,skillshare,universitate,universitet,shkola,scoala,kurs,kursy,libraria,carturesti,duolingo,domestika' },
+    { id: 'misc', name: 'Мелочи наличными', kw: '' },
+    { id: 'cash', name: 'Снятие наличных', kw: 'atm,bancomat,bankomat' },
+    { id: 'transfer', name: 'Переводы людям', kw: 'p2p' },
+    { id: 'other', name: 'Без раздела', kw: '' },
+    { id: 'income', name: 'Доход', kw: '' },
+    { id: 'own', name: 'Между своими счетами', kw: '' }
+  ];
+  var TR = { а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z', и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya', ă: 'a', â: 'a', î: 'i', ș: 's', ş: 's', ț: 't', ţ: 't' };
+  function norm(s) {
+    return String(s || '').toLowerCase().replace(/[а-яёăâîșşțţ]/g, function (c) { return TR[c] }).replace(/['’`]/g, ' ').replace(/[^a-z0-9.]+/g, ' ').replace(/\s+/g, ' ').replace(/yandeks/g, 'yandex').trim();
+  }
+  var PLACE = /^(chisinau|kishinev|balti|moldova|md|mda|mold|moscow|moskva|rus|ru|russia|srl|sa|ooo|ao|ip|www|com|bucuresti|bucharest|rou|irl|nld|gbr|usa|lux|tiraspol|sankt|peterburg)$/;
+  var KC = {}, KN = 0;
+  function key(m) { /* имена повторяются, второй раз не считаем */
+    var q = '$' + m; if (KC[q] !== undefined) return KC[q];
+    if (++KN > 5000) { KC = {}; KN = 0 }
+    return (KC[q] = key0(m));
+  }
+  function key0(m) {
+    var w = norm(m).replace(/\./g, ' ').split(' ').filter(function (x) { return x && !PLACE.test(x) && !/^\d{2,}$/.test(x) });
+    return w.slice(0, 3).join(' ') || norm(m) || 'unknown';
+  }
+  var KW = [];
+  CATS.forEach(function (c) { c.kw.split(',').forEach(function (k) { if (k) KW.push([k.replace(/\./g, ' '), c.id]) }) });
+  KW.sort(function (a, b) { return b[0].length - a[0].length });
+  /* бытовые слова для наличных: сравниваем по началу слова, чтобы «маршрутку» тоже узнавалось */
+  var ST = { food: 'хлеб,молок,овощ,фрукт,рынок,рынк,базар,мясо,мяса,продукт,магазин,вода,воду,piata,paine', cafe: 'обед,ужин,завтрак,шаурм,чаев,мороженое,пиво,перекус,булочк,выпечк,столов,кофе', transport: 'маршрутк,автобус,троллейб,проезд,билет,парковк', car: 'бензин,заправк,автомойк,мойк', home: 'аренд,квартир,коммунал,уборк', shop: 'цвет,подар,одежд,обув,сигарет,игрушк', health: 'лекарств,таблет,врач,аптек,анализ', beauty: 'стрижк,парикмах,барбер,маникюр,трениров', fun: 'кино,концерт,театр' }, STN = [];
+  Object.keys(ST).forEach(function (c) { ST[c].split(',').forEach(function (w) { STN.push([norm(w), c]) }) });
+  function has(o, k) { return Object.prototype.hasOwnProperty.call(o || {}, k) }
+  function categorize(merchant, rules) {
+    var k = key(merchant);
+    if (has(rules, k)) return rules[k];
+    var s = ' ' + norm(merchant).replace(/\./g, ' ') + ' ';
+    for (var i = 0; i < KW.length; i++) if (s.indexOf(' ' + KW[i][0] + ' ') >= 0) return KW[i][1];
+    for (i = 0; i < STN.length; i++) if (s.indexOf(' ' + STN[i][0]) >= 0) return STN[i][1];
+    return 'other';
+  }
+  function num(s) {
+    s = String(s).replace(/[\s  ']/g, '');
+    var m = s.match(/[.,](\d{1,2})$/);
+    if (m) return +(s.slice(0, -m[0].length).replace(/[.,]/g, '') + '.' + m[1]);
+    return +s.replace(/[.,]/g, '');
+  }
+  var N = '\\d{1,3}(?:[ \\u00a0\\u202f.,\']\\d{3})+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?';
+  var CUR = 'MDL|USD|EUR|RUB|RUR|RON|GBP|UAH|TRY|лей|лея|леев|lei|leu|руб(?:лей|ля|ль)?\\.?|р\\.?|[$€₽£]';
+  var CMAP = { 'лей': 'MDL', 'лея': 'MDL', 'леев': 'MDL', lei: 'MDL', leu: 'MDL', rur: 'RUB', 'р': 'RUB', '₽': 'RUB', $: 'USD', '€': 'EUR', '£': 'GBP' };
+  function cur(c) { c = c.toLowerCase().replace('.', ''); return CMAP[c] || (c.indexOf('руб') === 0 ? 'RUB' : c.toUpperCase()) }
+  function amounts(t) {
+    var re = new RegExp('([+\\-−–]\\s?)?(?:(MDL|USD|EUR|RUB|RUR|RON|GBP|UAH|[$€₽£])\\s?(' + N + ')(?![\\d])|(?:^|[^\\d.,*•:])(' + N + ')\\s?(' + CUR + ')(?![a-zа-яё]))', 'gi'), m, out = [];
+    while ((m = re.exec(t))) {
+      var raw = m[3] || m[4], at = m.index + m[0].indexOf(raw), before = t.slice(Math.max(0, at - 24), at).toLowerCase();
+      out.push({ v: num(raw), c: cur(m[2] || m[5]), i: m.index, e: m.index + m[0].length, plus: /\+\s*\S{0,3}\s*$/.test(before),
+        bal: /(баланс|остаток|доступно|dostupno|dost|disp(onibil)?|sold|balance|balans|available|ostatok)[^a-zа-яё\d]*(mdl|rub|eur|usd|[$€₽])?\s*$/i.test(before) || /(баланс|остаток|доступно|disponibil|sold|balance|dost|disp)\s*[:.\-]?\s*$/i.test(before),
+        fee: /(комисси[яи]|comision|fee|кешбэк|бонус\S*)[^\d]{0,6}$/i.test(before) });
+    }
+    return out;
+  }
+  var W = {
+    otp: /никому не (сообщ|говор|называ)|одноразов|код (для|подтвержд|вход)|^\s*(код|code|cod|otp)(?![a-zа-яё])|пароль|parol[aă]|\botp\b|one.?time|nu (divulg|comunic|transmite)|verification code|cod(ul)? (de )?(confirm|verific|securit|acces|unic)/i,
+    no: /отказ|отклон|недостаточно|не прошла|refuz|respins|insuficient|declin|otkaz|otklon|neodobr|nedostatochno|e[sș]uat/i,
+    back: /возврат|отмена (покупк|операц)|returnare|retur(?![a-z])|anulare|refund|reversal|vozvrat|storno/i,
+    inc: /зачислен|зарплат|поступлен|пополнен|перевод\s+(?:\S+\s+){0,3}от\s|прислал|alimentare|suplinire|[iî]ncasare|creditare|salariu|received|incoming|zachislen|popolnen|postuplen/i,
+    cash: /выдача|снятие|наличны|retragere|numerar|withdraw|vydacha|snyatie|bancomat|банкомат/i,
+    move: /перев[её]л|перевод|transfer|perevod|p2p/i,
+    buy: /покупка|оплата|списание|pokupka|oplata|tovar|achitare|cump[aă]r|plat[aă]|tranzac|purchase|payment|paid|spent|op(era[tț]i[ea]|:)/i,
+    ad: /кредит|вклад|акци[яи]|скидк|оформите|получите|до \d+\s?%|ofert|promo|reducer|câștig|castig|beneficiaz/i
+  };
+  function tidy(m) {
+    m = String(m || '').replace(/[\r\n\t]+/g, ' ').replace(/[\\/>|]+/g, ' ').replace(/\s{2,}/g, ' ').replace(/^[\s=+.,:;•·\-–—*]+|[\s,:;•·\-–—*]+$/g, '').trim();
+    var w = m.split(' ');
+    while (w.length > 1 && (PLACE.test(norm(w[w.length - 1]).replace(/\./g, '')) || /^[#№]?\d{2,}\.?$/.test(w[w.length - 1]))) w.pop();
+    m = w.join(' ').replace(/([^\s.]{3,})\.$/, '$1');
+    if (m.length > 3 && m === m.toUpperCase()) m = m.toLowerCase().replace(/(^|[\s.\-&*])([a-zа-яёăâîșț])/g, function (x, a, b) { return a + b.toUpperCase() });
+    return m.slice(0, 60);
+  }
+  /* «сорок пять» → 45: так иногда приходит диктовка */
+  var NW = {}; 'ноль один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать'.split(' ').forEach(function (w, i) { NW[w] = i }); NW['одна'] = 1; NW['две'] = 2;
+  'двадцать тридцать сорок пятьдесят шестьдесят семьдесят восемьдесят девяносто'.split(' ').forEach(function (w, i) { NW[w] = 20 + i * 10 }); 'сто двести триста четыреста пятьсот шестьсот семьсот восемьсот девятьсот'.split(' ').forEach(function (w, i) { NW[w] = 100 + i * 100 });
+  function digits(t) {
+    var out = [], sum = 0, on = false, last = 0;
+    function flush() { if (on) out.push(String(sum)); sum = 0; on = false; last = 0 }
+    String(t).split(/([ \n]+)/).forEach(function (w) {
+      if (/^[ \n]*$/.test(w)) { if (/\n/.test(w)) { flush(); out.push('\n') } return }
+      var m = w.match(/^([а-яё]+)([.,;!]?)$/i), k = m && m[1].toLowerCase(), th = /^тысяч[аиу]?$/.test(k || '');
+      if (th) { if (!on && /^\d{1,3}$/.test(out[out.length - 1] || '')) sum = +out.pop(); sum = (sum || 1) * 1000; on = true; last = 1000 }
+      else if (k && has(NW, k)) { var v = NW[k]; if (on && last < 1000 && v >= last) flush(); sum += v; on = true; last = v < 10 ? 1 : v < 20 ? 2 : v < 100 ? 20 : 100; if (v < 20) last = 0.5 }
+      else { flush(); out.push(w); return }
+      if (m[2]) { flush(); out[out.length - 1] += m[2] }
+    });
+    flush(); return out.join(' ').replace(/ ?\n ?/g, '\n');
+  }
+  /* «кофе 45, такси 80 и хлеб 12» → три записи */
+  function split(t) {
+    var p = t.split(/\s*(?:[;\n]+|,(?!\d)|\.\s|\sи\s)\s*/i).filter(function (x) { return x.trim() });
+    if (p.length > 1 && p.every(function (x) { return /\d/.test(x) && /[a-zа-яё]/i.test(x) })) return p;
+    var re = new RegExp('\\s*([a-zа-яё][^\\d]*?)\\s+(' + N + ')(?:\\s?(?:' + CUR + ')(?![a-zа-яё]))?', 'giy'), m, out = [], at = 0;
+    while ((m = re.exec(t))) { if (num(m[2]) < 5) return [t]; out.push(m[0].trim()); at = re.lastIndex }
+    return out.length > 1 && !t.slice(at).trim() ? out : [t];
+  }
+  /* → {kind:'ignore',why} | {type,amount,currency,merchant,card,balance,cat?,review} */
+  function parse(text, opt) {
+    opt = opt || {};
+    var t = String(text || '').replace(/ | /g, ' ').slice(0, 1500).trim();
+    if (opt.manual) t = t.replace(/^(?:я\s+)?(?:потратила?|купила?|заплатила?|отдала?|оплатила?)\s+(?:за\s+)?/i, '');
+    if (!opt.manual) {
+      if (W.otp.test(t)) return { kind: 'ignore', why: 'код' };
+      if (W.no.test(t)) return { kind: 'ignore', why: 'отказ' };
+    }
+    var A = amounts(t), main = A.filter(function (a) { return !a.bal && !a.fee && a.v > 0 })[0], bal = A.filter(function (a) { return a.bal })[0];
+    var kvSum = t.match(new RegExp('(?:сумма|summa|suma|amount)\\s*[:=]?\\s*(' + N + ')', 'i'));
+    if (!main && kvSum) main = { v: num(kvSum[1]), c: 'MDL', i: kvSum.index, e: kvSum.index + kvSum[0].length };
+    if (!main && opt.manual) {
+      var mm = t.match(new RegExp('(\\+\\s?)?(' + N + ')(?!.*\\d)'));
+      if (mm) main = { v: num(mm[2]), c: 'MDL', i: mm.index, e: mm.index + mm[0].length, plus: !!mm[1] };
+    }
+    if (!main || !(main.v > 0)) return { kind: 'ignore', why: 'нет суммы' };
+    var buy = W.buy.test(t), known = buy || W.inc.test(t) || W.back.test(t) || W.cash.test(t) || W.move.test(t);
+    if (!opt.manual && W.ad.test(t) && !known && !bal) return { kind: 'ignore', why: 'реклама' };
+    var card = (t.match(/(?:[*•·]{1,4}|MIR-?|МИР-?|VISA-?|MASTERCARD-?|MC-?|ECMC-?|СЧ[ЕЁ]Т-?|карт[аы]\s|card\s)\s?[*•·]*\s?(\d{4})(?!\d)/i) || [])[1] || '';
+    var type = W.back.test(t) ? 'refund' : (W.inc.test(t) || main.plus || (opt.manual && /^(получил|заработал|вернул|пришл|дали|мне )/i.test(t))) ? 'income' : 'expense';
+    var kv = t.match(/(?:адрес|adres[aă]?|locati[ae]|loca[tț]i[ae]|comerciant|merchant|магазин|beneficiar|место)\s*[:=]\s*([^\n;]+)/i), m;
+    if (kv) m = kv[1].replace(/\s+(podderzhka|suport|поддержка|data|дата|disp|dost|sold)\b.*$/i, '');
+    else {
+      m = t;
+      A.slice().sort(function (a, b) { return b.i - a.i }).concat(A.length ? [] : [main]).forEach(function (a) { m = m.slice(0, a.i) + ' \n ' + m.slice(a.e) });
+      m = m.replace(/(баланс|остаток|доступно|disponibil|balance|balans|sold|disp|dost)(?![a-zа-яё])\s*[:.]?/gi, '\n')
+        .replace(/(?:MIR|МИР|VISA|MASTERCARD|MC|ECMC|СЧ[ЕЁ]Т|карт[аыой]+|card(?:ul)?)?[\s\-]*[*•·]+\s?\d{4}/gi, '\n').replace(/(?:MIR|МИР|VISA|MASTERCARD|ECMC|СЧ[ЕЁ]Т)-?\d{4}/gi, '\n')
+        .replace(/\d{1,2}[.\/]\d{1,2}([.\/]\d{2,4})?/g, ' ').replace(/\d{1,2}:\d{2}(:\d{2})?/g, ' ')
+        .replace(/(^|[^a-zа-яё])(покупка|оплата|списание|возврат( покупки)?|отмена|перевод|зачисление|пополнение|pokupka|oplata|achitare|cump[aă]r[aă]tur[aă]|cump[aă]rare|plat[aă]|tranzac[tț]ie|purchase|payment|paid|you spent|сумма|suma|summa|сбербанк( онлайн)?|сбер|maibank|maib|reu[sș]it[aă]|успешно|aprobat[aă]?|одобрена|la|at|в магазине)(?=[^a-zа-яё]|$)/gi, '$1 ');
+      var parts = m.split('\n').map(tidy).filter(function (x) { return /[a-zа-яё]{2}/i.test(x) });
+      m = parts[0] || '';
+    }
+    m = tidy(m).replace(/^от\s+/i, '');
+    if (opt.manual) { m = m.replace(/^(на|за|в)\s+/i, '').replace(/\s+(за|на)$/i, ''); m = m.charAt(0).toUpperCase() + m.slice(1) }
+    var cat = type === 'income' ? 'income' : W.cash.test(t) ? 'cash' : (W.move.test(t) && !buy && categorize(m, {}) === 'other') ? 'transfer' : '';
+    return { type: type, amount: Math.round(main.v * 100) / 100, currency: main.c, merchant: m || (cat === 'cash' ? 'Наличные' : cat === 'transfer' ? 'Перевод' : type === 'income' ? 'Поступление' : 'Покупка'), card: card, balance: bal ? bal.v : '', cat: cat, review: !opt.manual && !known && !card && !bal };
+  }
+  var DEF = { MDL: 1, EUR: 20, USD: 17.2, RUB: 0.21, RON: 4, GBP: 23, UAH: 0.41, TRY: 0.41 };
+  function rate(c, r) { return (r && r[c]) || DEF[c] || 1 }
+  function pad(n) { return (n < 10 ? '0' : '') + n }
+  function day(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) }
+  function stamp(d) { return day(d) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) }
+  function id() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7) }
+  /* Одна покупка часто приходит дважды: из Apple Pay и из push банка, или на два телефона */
+  function findDup(ops, o, now) {
+    for (var i = ops.length - 1; i >= 0; i--) {
+      var p = ops[i], gap = Math.abs(now - new Date(p.ts));
+      if (gap > 10 * 60000 || p.amount !== o.amount || p.currency !== o.currency || p.type !== o.type) continue;
+      if (p.source === 'manual' && p.type !== 'income') continue;
+      if (o.raw && p.raw && String(p.raw).split('\n---\n').indexOf(o.raw) >= 0) { if (o.balance !== '' || gap < 2 * 60000) return { same: true, op: p }; continue }
+      if (p.source.indexOf(o.source) < 0) return { same: false, op: p };
+    }
+    return null;
+  }
+  function ingest(st, inp, now) {
+    now = now || new Date();
+    var cash = inp.via === 'cash';
+    if ((cash || inp.via === 'manual') && !inp.one && inp.amount === undefined) {
+      var ps = split(digits(inp.text)), got = [], sv, msg = '';
+      ps.forEach(function (x) { var r = ingest(st, { text: x, via: inp.via, one: 1 }, now); if (r.op) { got.push(r.op); sv = r.settings || sv; msg = r.message } });
+      if (!got.length) return { action: 'ignore', why: 'нет суммы', message: 'Не услышал сумму. Скажите, например: кофе 45' };
+      if (got.length > 1) msg = got.map(function (o) { return o.merchant + ' ' + fmt(o.amount, o.currency) }).join(', ') + msg.replace(/^.*? → [^.]*/, '').replace(/^\. В разделе[^.]*/, '').replace(/^\. Лимит[^.]*/, '');
+      return { action: 'add', op: got[got.length - 1], ops: got, settings: sv, message: msg };
+    }
+    var manual = cash || inp.via === 'manual', via = manual ? 'manual' : inp.via === 'wallet' ? 'wallet' : 'push';
+    var raw = String(inp.text || '').trim(), p;
+    if (inp.amount !== undefined && inp.amount !== '') {
+      p = parse(String(inp.amount), { manual: true });
+      if (!p.kind) { p.merchant = tidy(inp.merchant) || 'Покупка'; p.card = String(inp.card || '').slice(0, 40); p.type = 'expense'; p.cat = ''; p.balance = '' }
+      raw = raw || [inp.merchant, inp.amount, inp.card].join(' | ');
+    } else p = parse(raw, { manual: manual });
+    if (cash && !p.kind) p.card = CASH;
+    if (p.kind === 'ignore') return { action: 'ignore', why: p.why, message: 'Пропущено: ' + p.why };
+    var o = { id: id(), ts: stamp(now), type: p.type, merchant: p.merchant, amount: p.amount, currency: p.currency, base: Math.round(p.amount * rate(p.currency, st.rates) * 100) / 100,
+      cat: has(st.settings.rules, key(p.merchant)) && p.type !== 'income' ? st.settings.rules[key(p.merchant)] : (p.cat || categorize(p.merchant, st.settings.rules)), card: p.card, source: via, note: '', raw: manual ? '' : raw.slice(0, 600), balance: p.balance, status: p.review ? 'review' : 'ok' };
+    var d = manual ? null : findDup(st.ops, o, now);
+    if (d && d.same) return { action: 'dup', op: d.op, message: 'Уже записано: ' + d.op.merchant };
+    if (d) {
+      var q = d.op; q.source += '+' + o.source; q.raw = q.raw + '\n---\n' + o.raw;
+      if (q.cat === 'other' && o.cat !== 'other') { q.cat = o.cat; q.merchant = o.merchant }
+      if (!q.card) q.card = o.card; if (q.balance === '') q.balance = o.balance;
+      if (o.status === 'ok') q.status = 'ok';
+      return { action: 'merge', op: q, message: 'Уже записано: ' + q.merchant };
+    }
+    st.ops.push(o);
+    var got = o.type === 'income' && o.status === 'ok' && o.cat !== 'own' ? settle(st, o) : null;
+    return { action: 'add', op: o, settings: got ? st.settings : undefined, message: (got ? 'Дождались: ' + got.name + '. ' : '') + reply(st, o, now) };
+  }
+  function fmt(n, c, dec) {
+    var s = (Math.round(Math.abs(n) * 100) / 100).toFixed(dec === undefined ? (Math.abs(n) % 1 > 0.004 ? 2 : 0) : dec).split('.');
+    return (n < 0 ? '−' : '') + s[0].replace(/\B(?=(\d{3})+$)/g, ' ') + (s[1] ? ',' + s[1] : '') + ' ' + ({ MDL: 'лей', RUB: '₽', EUR: '€', USD: '$' }[c || 'MDL'] || c);
+  }
+  function catName(i) { for (var k = 0; k < CATS.length; k++) if (CATS[k].id === i) return CATS[k].name; return 'Без раздела' }
+  function reply(st, o, now) {
+    if (o.status === 'review') return 'Проверьте: ' + o.merchant + ', ' + fmt(o.amount, o.currency);
+    var s = o.merchant + ' ' + (o.type === 'expense' ? '−' : '+') + fmt(o.amount, o.currency) + (o.merchant === catName(o.cat) ? '' : ' → ' + catName(o.cat));
+    var m = month(st, now);
+    if (o.cat === 'cash') { var w = pocket(st); return 'Снято ' + fmt(o.amount, o.currency) + (w === null ? '' : '. В кошельке ' + fmt(w, 'MDL', 0)) }
+    if (o.type !== 'expense') return s + (m.F && m.safe > 0 ? '. Теперь в день можно ' + fmt(m.safe, 'MDL', 0) : '');
+    var  lim = +(st.settings.limits || {})[o.cat] || 0;
+    if (lim) { var left = lim - (m.cats[o.cat] || 0); s += left >= 0 ? '. В разделе осталось ' + fmt(left, 'MDL', 0) : '. Лимит превышен на ' + fmt(-left, 'MDL', 0) }
+    if (m.safe !== null) s += m.safe >= 0 ? '. На сегодня ещё ' + fmt(m.safe, 'MDL', 0) : '. Сегодня сверх нормы ' + fmt(-m.safe, 'MDL', 0);
+    return s;
+  }
+  var CASH = 'наличные';
+  /* Сколько должно быть в кошельке: сняли в банкомате, получили, потратили */
+  function pocket(st) {
+    var p = st.settings.pocket; if (!p) return null; var v = +p.amount;
+    st.ops.forEach(function (o) {
+      if (o.ts <= p.ts || o.status === 'review') return;
+      if (o.cat === 'cash') v += o.type === 'expense' ? +o.base : 0;
+      else if (o.card === CASH) v += o.type === 'expense' ? -o.base : +o.base;
+    });
+    return Math.round(v * 100) / 100;
+  }
+  function spend(o) { return o.status === 'review' || o.cat === 'own' || o.cat === 'cash' || o.type === 'income' ? 0 : o.type === 'refund' ? -o.base : +o.base }
+  function nextMonth(d) { var n = new Date(d.getFullYear(), d.getMonth() + 1, 1), last = new Date(n.getFullYear(), n.getMonth() + 1, 0).getDate(); n.setDate(Math.min(d.getDate(), last)); return n }
+  function recurring(st, now) {
+    var g = {}, out = [];
+    st.ops.forEach(function (o) { if (o.type === 'expense' && o.status !== 'review' && o.cat !== 'own' && o.cat !== 'cash' && o.cat !== 'transfer') { var k = key(o.merchant) + '|' + o.currency; (g['$' + k] = g['$' + k] || []).push(o) } });
+    Object.keys(g).forEach(function (k) {
+      var a = g[k].sort(function (x, y) { return x.ts < y.ts ? -1 : 1 }), l = a[a.length - 1], soft = /^(subs|home|telecom)$/.test(l.cat);
+      if (a.length < (soft ? 2 : 3)) return;
+      for (var i = 1; i < a.length; i++) {
+        var gap = (new Date(a[i].ts) - new Date(a[i - 1].ts)) / 864e5, r = a[i].amount / a[i - 1].amount;
+        if (gap < 25 || gap > 36 || r < 0.6 || r > 1.6) return;
+      }
+      if ((now - new Date(l.ts)) / 864e5 > 40) return;
+      var p = a[a.length - 2];
+      out.push({ key: key(l.merchant), merchant: l.merchant, cat: l.cat, amount: l.amount, currency: l.currency, base: +l.base, next: day(nextMonth(new Date(l.ts))), up: l.amount > p.amount * 1.02 ? l.amount - p.amount : 0, since: a[0].ts.slice(0, 10) });
+    });
+    var hid = st.settings.hidden || [];
+    return out.filter(function (s) { return hid.indexOf(s.key) < 0 }).sort(function (a, b) { return a.next < b.next ? -1 : 1 });
+  }
+  /* Итоги месяца: сколько ушло, сколько можно сегодня, чем закончится месяц */
+  function month(st, now) {
+    var y = now.getFullYear(), mo = now.getMonth(), days = new Date(y, mo + 1, 0).getDate(), d = now.getDate(), pre = y + '-' + pad(mo + 1), td = day(now);
+    var by = [], cats = {}, total = 0, today = 0, inc = 0, i;
+    for (i = 0; i <= days; i++) by[i] = 0;
+    st.ops.forEach(function (o) {
+      if (o.ts.slice(0, 7) !== pre) return;
+      if (o.type === 'income' && o.status !== 'review' && o.cat !== 'own') inc += +o.base;
+      var s = spend(o); if (!s) return;
+      by[+o.ts.slice(8, 10)] += s; cats[o.cat] = (cats[o.cat] || 0) + s; total += s; if (o.ts.slice(0, 10) === td) today += s;
+    });
+    var rec = recurring(st, now), recK = {}, soon = 0;
+    rec.forEach(function (r) { recK['$' + r.key] = 1; if (r.next.slice(0, 7) === pre && r.next > td) soon += r.base });
+    soon += planned(st, td, pre + '-' + pad(days));
+    var from = day(new Date(y, mo, d - 29)), v = 0, first = td;
+    st.ops.forEach(function (o) { var k = o.ts.slice(0, 10); if (k < first) first = k; if (k >= from && k <= td && !recK['$' + key(o.merchant)]) v += spend(o) });
+    var span = Math.min(30, Math.max(1, Math.round((new Date(td + 'T12:00:00') - new Date(first + 'T12:00:00')) / 864e5) + 1));
+    var fc = total + soon + Math.max(0, v / span) * (days - d), fr = mode(st.settings) === 'free', b = fr ? 0 : +st.settings.budget || 0, all = 0;
+    st.ops.forEach(function (o) { var k = o.ts.slice(0, 10); if (k >= from && k <= td) all += spend(o) });
+    var F = fr ? free(st, now, rec, Math.max(0, all / span), span >= 7) : null;
+    return { days: days, d: d, by: by, cats: cats, total: total, today: today, income: inc, soon: soon, rec: rec, forecast: fc, enough: span >= 7, budget: b, free: fr, F: F, safe: fr ? (F ? F.safe : null) : b ? (b - (total - today) - soon) / (days - d + 1) - today : null };
+  }
+  function mode(s) { return s.mode || (+s.budget ? 'plan' : 'free') }
+  /* Непостоянный доход: тратим только то, что уже пришло; ожидаемое считаем отдельно */
+  function free(st, now, rec, burn, enough) {
+    var s = st.settings, c = s.cash; if (!c || c.ts === undefined) return null;
+    var td = day(now), days = +s.horizon || 30, have = +c.amount, inc = 0, today = 0, soon = 0, end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + days), ed = day(end);
+    st.ops.forEach(function (o) {
+      if (o.ts <= c.ts || o.status === 'review' || o.cat === 'own') return;
+      if (o.type === 'income') { have += +o.base; inc += +o.base } else { var v = spend(o); have -= v; if (o.ts.slice(0, 10) === td) today += v }
+    });
+    rec.forEach(function (r) { var d = new Date(r.next + 'T12:00:00'); for (var i = 0; i < 4 && day(d) < ed; i++) { if (day(d) > td) soon += r.base; d = nextMonth(d) } });
+    soon += planned(st, td, add(ed, -1));
+    var reserve = inc * (+s.tax || 0) / 100, own = have - reserve, ex = (s.expected || []).map(function (e) {
+      var b = e.amount * rate(e.currency, st.rates) * (1 - (+s.tax || 0) / 100), n = Math.round((new Date(e.date + 'T12:00:00') - new Date(td + 'T12:00:00')) / 864e5);
+      return { e: e, base: b, late: n < 0 ? -n : 0, at: n < 0 ? Math.min(7, days) : n, p: { sure: 0, likely: 1, maybe: 2 }[e.chance] || 0 };
+    });
+    /* остаток по дням в трёх случаях: только точное, плюс вероятное, плюс всё */
+    var lines = [0, 1, 2].map(function (lv) { var a = []; for (var i = 0; i <= days; i++) { var v = own - burn * i; ex.forEach(function (x) { if (x.p <= lv && x.at <= i) v += x.base }); a.push(v) } return a });
+    return { have: have, reserve: reserve, own: own, soon: soon, days: days, end: ed, safe: (own + today - soon) / days - today, burn: burn, enough: enough, runway: enough && burn > 0 ? Math.max(0, Math.floor(own / burn)) : null, ex: ex, lines: lines };
+  }
+  /* Пришли деньги, похожие на ожидаемую оплату: снимаем её с ожидания */
+  function settle(st, o) {
+    var a = st.settings.expected || [], best = -1, bd = 0.04;
+    a.forEach(function (e, i) { var d = e.currency === o.currency ? Math.abs(o.amount / e.amount - 1) : Math.abs(o.base / (e.amount * rate(e.currency, st.rates)) - 1); if (d < bd) { bd = d; best = i } });
+    if (best < 0) return null;
+    var e = a[best]; st.settings.expected = a.filter(function (x) { return x !== e });
+    if (!o.note) o.note = e.name; return e;
+  }
+  /* ---------- календарь ---------- */
+  function dd(s) { return new Date(s + 'T12:00:00') }
+  function add(s, n) { var d = dd(s); d.setDate(d.getDate() + n); return day(d) }
+  function occurs(e, d) {
+    if (!e || !e.date || d < e.date || (e.skip || []).indexOf(d) >= 0) return false;
+    var r = e.repeat || 'none';
+    if (r === 'none') return d === e.date;
+    if (r === 'day') return true;
+    if (r === 'week') return Math.round((dd(d) - dd(e.date)) / 864e5) % 7 === 0;
+    var a = +e.date.slice(8), b = +d.slice(8), last = new Date(+d.slice(0, 4), +d.slice(5, 7), 0).getDate();
+    if (r === 'year' && d.slice(5, 7) !== e.date.slice(5, 7)) return false;
+    return b === a || (a > last && b === last);
+  }
+  /* запланированные траты в (from, to]: уменьшают сумму на день */
+  function planned(st, from, to) {
+    var ev = (st.settings.events || []).filter(function (e) { return +e.amount > 0 }), sum = 0;
+    if (!ev.length) return 0;
+    for (var d = add(from, 1), i = 0; d <= to && i < 120; d = add(d, 1), i++) ev.forEach(function (e) { if (occurs(e, d)) sum += e.amount * rate(e.currency || 'MDL', st.rates) });
+    return sum;
+  }
+  var MN = { 'янв': 0, 'фев': 1, 'мар': 2, 'апр': 3, 'мая': 4, 'май': 4, 'июн': 5, 'июл': 6, 'авг': 7, 'сен': 8, 'окт': 9, 'ноя': 10, 'дек': 11 };
+  var WD = [/^вс$|^воскр/, /^пн$|^понед/, /^вт$|^вторн/, /^ср$|^сред/, /^чт$|^четв/, /^пт$|^пятн/, /^сб$|^субб/];
+  function wd(w) { for (var i = 0; i < 7; i++) if (WD[i].test(w)) return i; return -1 }
+  var E_ = '(?=[\\s,.!?;]|$)', S_ = '(?:^|\\s)';
+  /* «стоматолог завтра в 15:00 600 лей» → план */
+  function when(text, now, base) {
+    var s = ' ' + String(text || '').replace(/\s+/g, ' ').trim() + ' ', td = day(now), date = '', time = '', amount = 0, currency = 'MDL', repeat = 'none', m;
+    function cut(re, f) { var x = s.match(re); if (!x) return false; if (f(x) === false) return false; s = s.slice(0, x.index) + ' ' + s.slice(x.index + x[0].length); return true }
+    function fut(y, mo, d) { var x = new Date(y, mo, d, 12); if (x.getMonth() !== mo) return ''; var k = day(x); if (k < td) { x = new Date(y + 1, mo, d, 12); k = day(x) } return k }
+    function dom(n) { if (n < 1 || n > 31) return ''; for (var k = 0; k < 3; k++) { var x = new Date(now.getFullYear(), now.getMonth() + k, n, 12); if (x.getDate() === n && day(x) >= td) return day(x) } return '' }
+    function nextWd(w, incl) { var k = (w - now.getDay() + 7) % 7; if (!k && !incl) k = 7; return add(td, k) }
+    cut(new RegExp(S_ + '(?:кажд\\S*\\s+(\\d{1,2})(?:-?(?:е|го|ое))?\\s*числ\\S*)' + E_, 'i'), function (x) { repeat = 'month'; var n = +x[1]; if (n < 1 || n > 31) return false; date = dom(n) });
+    cut(new RegExp(S_ + 'кажд\\S*\\s+([а-яё]+)' + E_, 'i'), function (x) {
+      var w = x[1].toLowerCase(), k = wd(w);
+      if (k >= 0) { repeat = 'week'; date = nextWd(k, true); return }
+      if (/^(день|дня)$/.test(w)) repeat = 'day'; else if (/^недел/.test(w)) repeat = 'week'; else if (/^месяц/.test(w)) repeat = 'month'; else if (/^год/.test(w)) repeat = 'year'; else return false;
+    });
+    cut(new RegExp(S_ + '(ежедневно|еженедельно|ежемесячно|ежегодно)' + E_, 'i'), function (x) { repeat = { 'ежедневно': 'day', 'еженедельно': 'week', 'ежемесячно': 'month', 'ежегодно': 'year' }[x[1].toLowerCase()] });
+    if (!date) cut(new RegExp(S_ + '(сегодня|послезавтра|завтра)' + E_, 'i'), function (x) { date = add(td, { 'сегодня': 0, 'завтра': 1, 'послезавтра': 2 }[x[1].toLowerCase()]) });
+    if (!date) cut(new RegExp(S_ + 'через\\s+(\\d+\\s+)?(дн\\S*|день|недел\\S*|месяц\\S*)' + E_, 'i'), function (x) { var n = +(x[1] || 1), u = x[2].toLowerCase(); if (/^недел/.test(u)) n *= 7; if (/^месяц/.test(u)) { var d = new Date(now); d.setMonth(d.getMonth() + n); date = day(d); return } date = add(td, n) });
+    if (!date) cut(new RegExp(S_ + '(\\d{1,2})\\s+(янв|фев|мар|апр|мая|май|июн|июл|авг|сен|окт|ноя|дек)[а-яё]*\\.?(?:\\s+(\\d{4}))?' + E_, 'i'), function (x) { var y = x[3] ? +x[3] : now.getFullYear(), mo = MN[x[2].toLowerCase()]; date = x[3] ? day(new Date(y, mo, +x[1], 12)) : fut(y, mo, +x[1]); if (!date) return false });
+    cut(new RegExp(S_ + '(?:(?:в|к|на)\\s+)?(\\d{1,2}):(\\d{2})' + E_, 'i'), function (x) { if (+x[1] > 23 || +x[2] > 59) return false; time = (x[1].length < 2 ? '0' : '') + x[1] + ':' + x[2] });
+    if (!time) cut(new RegExp(S_ + '(?:в|к)\\s+(\\d{1,2})[.](\\d{2})' + E_, 'i'), function (x) { if (+x[1] > 23 || +x[2] > 59) return false; time = (x[1].length < 2 ? '0' : '') + x[1] + ':' + x[2] });
+    if (!date) cut(new RegExp(S_ + '(\\d{1,2})[./](\\d{1,2})(?:[./](\\d{2,4}))?' + E_), function (x) { var mo = +x[2] - 1; if (mo > 11 || +x[1] > 31) return false; var y = x[3] ? +(x[3].length === 2 ? '20' + x[3] : x[3]) : 0; date = y ? day(new Date(y, mo, +x[1], 12)) : fut(now.getFullYear(), mo, +x[1]); if (!date) return false });
+    if (!date) cut(new RegExp(S_ + '(\\d{1,2})(?:-?(?:е|го|ое))?\\s+числ\\S*' + E_, 'i'), function (x) { var n = +x[1]; date = dom(n); if (!date) return false });
+    if (!date) cut(new RegExp(S_ + '(?:во?\\s+)?(понедельник|вторник|сред[уа]|четверг|пятниц[уа]|суббот[уа]|воскресенье|пн|вт|ср|чт|пт|сб|вс)' + E_, 'i'), function (x) { date = nextWd(wd(x[1].toLowerCase()), false) });
+    if (!time) cut(new RegExp(S_ + '(?:в|к)\\s+(\\d{1,2})(?:\\s*(утра|дня|вечера|ночи|ч\\.?|час\\S*))?' + E_, 'i'), function (x) { var h = +x[1], p = (x[2] || '').toLowerCase(); if (h > 23) return false; if ((p === 'вечера' || p === 'дня') && h < 12) h += 12; time = (h < 10 ? '0' : '') + h + ':00' });
+    cut(new RegExp('(?:за\\s+)?(' + N + ')\\s?(' + CUR + ')(?![a-zа-яё])', 'i'), function (x) { amount = num(x[1]); currency = cur(x[2]) }) ||
+    cut(new RegExp(S_ + 'за\\s+(' + N + ')' + E_, 'i'), function (x) { amount = num(x[1]) }) ||
+    cut(new RegExp('\\s(\\d+(?:[.,]\\d{1,2})?)\\s*$'), function (x) { if (num(x[1]) < 10) return false; amount = num(x[1]) });
+    var t = s.replace(/\s+/g, ' ').replace(/^[\s,.;:\-–—]+|[\s,.;:\-–—]+$/g, '').replace(/(^|\s)(в|во|на|к|за|до)$/i, '').replace(/^(в|во|на|к)\s/i, '').trim();
+    return { title: t ? t.charAt(0).toUpperCase() + t.slice(1, 80) : 'План', date: date || base || td, time: time, amount: Math.round(amount * 100) / 100, currency: currency, repeat: repeat };
+  }
+  function blank() { return { ops: [], settings: { budget: 0, limits: {}, rules: {}, goals: [], hidden: [], expected: [], events: [], horizon: 30, tax: 0 }, rates: {} } }
+  return { CATS: CATS, norm: norm, key: key, parse: parse, categorize: categorize, ingest: ingest, month: month, settle: settle, occurs: occurs, planned: planned, when: when, addDays: add, pocket: pocket, reply: reply, CASH: CASH, digits: digits, split: split, mode: mode, recurring: recurring, spend: spend, fmt: fmt, catName: catName, day: day, stamp: stamp, rate: rate, id: id, blank: blank };
+})();
